@@ -189,6 +189,8 @@ jobs:
           # Turned off on purpose; the narrow --allowedTools list below is the boundary.
           restrict_untrusted_prs: "false"
           claude_args: >-
+            --model claude-sonnet-5-5
+            --effort medium
             --max-turns 30
             --allowedTools "Read,Glob,Grep,Edit,Write,Bash(git config:*),Bash(git add:*),Bash(git commit:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr comment:*),Bash(gh run list:*),Bash(gh run view:*),Bash(dotnet restore:*),Bash(dotnet build:*),Bash(npm ci:*),Bash(npm run build:*)"
             --disallowedTools "Bash(git push:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh api:*)"
