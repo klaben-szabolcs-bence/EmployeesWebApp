@@ -1,0 +1,38 @@
+# Minimal CI: does it still build? (The repo has no tests yet, see README.)
+# Job names `backend` and `frontend` are what the branch ruleset should require,
+# and what dependabot-auto.yml waits on.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # also used by dependabot-auto.yml to re-run CI after a Claude fix commit
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build WebAPI/WebAPI.sln --configuration Release
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Frontend/EmployeesExampleWebApp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22 # Angular 21 needs ^20.19 || ^22.12 || >=24
+          cache: npm
+          cache-dependency-path: Frontend/EmployeesExampleWebApp/package-lock.json
+      - run: npm ci
+      - run: npm run build
