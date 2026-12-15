@@ -60,14 +60,36 @@ jobs:
 
       # Per-dependency decision from the JSON: `update-type` alone is only the highest
       # bump of a group, and the other scalar outputs describe the first dependency only.
+      #
+      # Newer Dependabot commits can omit `update-type` from their metadata (seen on a
+      # NuGet PR: only `dependency-version`), so fetch-metadata returns "". Then derive
+      # it from the PR title "Bump X from A to B". Anything unparseable or a pre-release
+      # stays risky.
       - id: decide
         env:
           DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           count=$(jq 'length' <<<"$DEPS_JSON")
-          risky=$(jq '[.[] | select(.updateType != "version-update:semver-patch" and .updateType != "version-update:semver-minor")] | length' <<<"$DEPS_JSON")
-          if [ "$count" -eq 1 ] && [ "$risky" -eq 0 ]; then safe=true; else safe=false; fi
-          echo "deps=$count risky=$risky -> safe=$safe"
+          ut=$(jq -r '.[0].updateType // ""' <<<"$DEPS_JSON")
+          if [ "$count" -eq 1 ] && [ -z "$ut" ]; then
+            re='from v?([0-9][^ ]*) to v?([0-9][^ ]*)'
+            if [[ $PR_TITLE =~ $re ]]; then
+              old=${BASH_REMATCH[1]}; new=${BASH_REMATCH[2]}
+              IFS=. read -r o1 o2 _ <<<"$old"; IFS=. read -r n1 n2 _ <<<"$new"
+              if [[ $old == *-* || $new == *-* ]]; then ut=prerelease
+              elif [ "$o1" != "$n1" ]; then ut=version-update:semver-major
+              elif [ "${o2:-0}" != "${n2:-0}" ]; then ut=version-update:semver-minor
+              else ut=version-update:semver-patch; fi
+              echo "update-type missing, derived from title ($old -> $new): $ut"
+            fi
+          fi
+          if [ "$count" -eq 1 ] && { [ "$ut" = version-update:semver-patch ] || [ "$ut" = version-update:semver-minor ]; }; then
+            safe=true
+          else
+            safe=false
+          fi
+          echo "deps=$count update-type=${ut:-unknown} -> safe=$safe"
           echo "safe=$safe" >> "$GITHUB_OUTPUT"
 
       - name: Approve and enable auto-merge
