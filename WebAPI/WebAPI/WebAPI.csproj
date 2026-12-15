@@ -15,7 +15,7 @@
     <!-- Newtonsoft is load-bearing: JsonResult(DataTable) does not serialise
          under System.Text.Json. Do not swap this out without replacing the
          DataTable-based responses first. -->
-    <PackageReference Include="Microsoft.AspNetCore.Mvc.NewtonsoftJson" Version="10.0.11" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.NewtonsoftJson" Version="10.0.16" />
     <PackageReference Include="Swashbuckle.AspNetCore" Version="10.2.3" />
     <PackageReference Include="System.Data.SqlClient" Version="4.8.6" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.11" />
