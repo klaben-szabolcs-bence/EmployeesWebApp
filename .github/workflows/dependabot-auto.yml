@@ -7,27 +7,37 @@
 #  Tier 2 - anything that needs judgment (major bump, grouped PR touching several
 #    dependencies, or CI went red on a tier-1 PR): Claude reads the diff + release
 #    notes, greps how THIS repo uses the package, then either comments with a
-#    merge/hold recommendation or pushes a small mechanical fix commit and explains
-#    it. Claude never approves or merges. A human does, always.
+#    merge/hold recommendation or commits a small mechanical fix and explains it.
+#    Claude never approves, merges or pushes. A trusted step pushes its commit, and
+#    a human reviews and merges everything Claude flagged or touched.
 #
-# Setup that must exist outside this file (see the PR / chat notes):
+# Auth to Anthropic is keyless (workload identity federation, GitHub OIDC): no API
+# key secret. The IDs below are not secrets.
+#
+# Setup that must exist outside this file:
 #  - Settings > General > "Allow auto-merge" ON
 #  - Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests" ON
 #  - A ruleset on `main` requiring the CI checks `backend` and `frontend`
 #    (without it, --auto merges immediately instead of waiting for CI)
-#  - ANTHROPIC_API_KEY as a *Dependabot* secret (Settings > Secrets > Dependabot).
-#    Dependabot-triggered runs cannot read normal Actions secrets.
+#  - Claude Console > Workload identity > Connect workload > GitHub Actions, then put the
+#    resulting IDs into the `claude` job below. Federation rule suggestion:
+#      subject_prefix: repo:klaben-szabolcs-bence/EmployeesWebApp:pull_request
+#      claims: { actor: "dependabot[bot]", workflow: "Dependabot auto" }
+#      audience: https://api.anthropic.com
+#
+# FALLBACK: if the "OIDC token available" step fails (GitHub may not give Dependabot
+# runs an OIDC token), replace the four anthropic_* federation inputs with
+# `anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}` and store that key as a
+# *Dependabot* secret (Settings > Secrets > Dependabot), and drop `id-token: write`.
+# Do not set both: a static key silently disables federation.
 name: Dependabot auto
 
 on:
   pull_request:
     types: [opened, synchronize]
 
-# Repo-wide token, no PAT. Dependabot runs start read-only; this block raises it.
-permissions:
-  contents: write       # Claude pushes fix commits to the PR branch
-  pull-requests: write  # approve, auto-merge, comment
-  actions: write        # re-dispatch CI after a Claude push (GITHUB_TOKEN pushes don't trigger workflows)
+# Nothing by default; every job asks for exactly what it needs.
+permissions: {}
 
 concurrency:
   group: dependabot-auto-${{ github.event.pull_request.number }}
@@ -37,14 +47,19 @@ jobs:
   triage:
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write       # `gh pr merge --auto`
+      pull-requests: write  # approve + auto-merge
     outputs:
       safe: ${{ steps.decide.outputs.safe }}
     steps:
       - id: meta
-        uses: dependabot/fetch-metadata@v2
+        uses: dependabot/fetch-metadata@v3
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Per-dependency decision from the JSON: `update-type` alone is only the highest
+      # bump of a group, and the other scalar outputs describe the first dependency only.
       - id: decide
         env:
           DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
@@ -64,14 +79,19 @@ jobs:
           gh pr review --approve "$PR_URL"
           gh pr merge --auto --squash "$PR_URL"
 
-  # Tier-1 safety net: auto-merge just sits there if CI fails, so watch CI and
-  # hand red PRs to Claude. (Our own jobs also show up in `gh pr checks`, hence
-  # the filter on the "CI" workflow, or this job would wait on itself.)
+  # Tier-1 safety net: auto-merge just sits there if CI fails, so watch CI and hand
+  # red PRs to Claude. Our own jobs also show up in `gh pr checks`, hence the filter
+  # on the "CI" workflow, or this job would wait on itself.
   wait-ci:
     needs: triage
     if: needs.triage.outputs.safe == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
     outputs:
       result: ${{ steps.watch.outputs.result }}
     steps:
@@ -84,7 +104,10 @@ jobs:
           result=timeout
           for _ in $(seq 1 70); do
             sleep 30
-            ci=$(gh pr checks "$PR_URL" --json workflow,bucket 2>/dev/null | jq '[.[] | select(.workflow == "CI")]' || echo '[]')
+            # "no checks reported" is an error right after a push, so tolerate it and retry
+            raw=$(gh pr checks "$PR_URL" --json workflow,bucket 2>/dev/null || true)
+            if [ -z "$raw" ]; then raw='[]'; fi
+            ci=$(jq '[.[] | select(.workflow == "CI")]' <<<"$raw")
             n=$(jq length <<<"$ci")
             failed=$(jq '[.[] | select(.bucket == "fail" or .bucket == "cancel")] | length' <<<"$ci")
             pending=$(jq '[.[] | select(.bucket == "pending")] | length' <<<"$ci")
@@ -101,7 +124,20 @@ jobs:
       (needs.triage.outputs.safe != 'true' || needs.wait-ci.outputs.result == 'failed')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      id-token: write       # GitHub OIDC token for Anthropic workload identity federation
+      contents: write       # push Claude's fix commit to the PR branch (trusted step below)
+      pull-requests: write  # comments, cancel auto-merge
+      actions: write        # re-dispatch CI after the push; also lets Claude read run logs
+      checks: read          # `gh pr checks`
     steps:
+      - name: Check an OIDC token is available
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::No OIDC token for this Dependabot run. See the FALLBACK note at the top of this file."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.ref }}
@@ -116,14 +152,24 @@ jobs:
         run: gh pr merge --disable-auto "$PR_URL" || true
 
       - uses: anthropics/claude-code-action@v1
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Keyless auth. Fill these in from the Console. Not secrets.
+          anthropic_federation_rule_id: fdrl_01VxC9YVc39F3P7CSGT58ZKR
+          anthropic_organization_id: 83871efc-e5eb-4c36-b56d-e885befbab84
+          anthropic_service_account_id: svac_015Evt1i8AextPJ6zKDBh5by
+          anthropic_workspace_id: wrkspc_01Q73SSjqYsRYg2d5c4Wtnhm
+          github_token: ${{ secrets.GITHUB_TOKEN }}   # skips the Claude GitHub App token exchange
           allowed_bots: "dependabot[bot]"
+          # Default (true) treats bot-authored PRs as untrusted and blocks shells and
+          # package managers, so Claude could not run `dotnet build` / `npm run build`.
+          # Turned off on purpose; the narrow --allowedTools list below is the boundary.
+          restrict_untrusted_prs: "false"
           claude_args: >-
             --max-turns 30
-            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(git config:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr comment:*),Bash(gh run list:*),Bash(gh run view:*),Bash(dotnet restore:*),Bash(dotnet build:*),Bash(npm ci:*),Bash(npm run build:*)"
-            --disallowedTools "Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh api:*)"
+            --allowedTools "Read,Glob,Grep,Edit,Write,Bash(git config:*),Bash(git add:*),Bash(git commit:*),Bash(git diff:*),Bash(git log:*),Bash(git status:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh pr comment:*),Bash(gh run list:*),Bash(gh run view:*),Bash(dotnet restore:*),Bash(dotnet build:*),Bash(npm ci:*),Bash(npm run build:*)"
+            --disallowedTools "Bash(git push:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh api:*)"
           prompt: |
             You are triaging Dependabot pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}
             (ASP.NET Core Web API in WebAPI/, Angular client in Frontend/EmployeesExampleWebApp/).
@@ -143,22 +189,24 @@ jobs:
                    and a clear MERGE or HOLD recommendation.
                (b) Only if you are confident the fix is small and mechanical (renamed method, changed
                    signature, updated interface): make the minimal edit, confirm with `dotnet build WebAPI/WebAPI.sln`
-                   and/or `npm ci && npm run build` in Frontend/EmployeesExampleWebApp, commit
+                   and/or `npm ci && npm run build` in Frontend/EmployeesExampleWebApp, then commit LOCALLY
                    (`git config user.name "claude[bot]"`; `git config user.email "noreply@anthropic.com"`),
-                   end the commit message with the trailer `Co-Authored-By: Claude <noreply@anthropic.com>`,
-                   `git push`, then post a PR comment explaining what you changed and why.
-            Never edit more than the fix needs. Never run `gh pr review` or `gh pr merge`, and never
+                   ending the commit message with the trailer `Co-Authored-By: Claude <noreply@anthropic.com>`.
+                   Do NOT push: the workflow pushes your commit after you finish. Post a PR comment explaining
+                   what you changed and why. Never edit anything under .github/workflows.
+            Never edit more than the fix needs. Never run `gh pr review`, `gh pr merge` or `git push`, and never
             approve or merge: a human reviews and merges everything you flag or touch.
 
-      # Commits pushed with GITHUB_TOKEN do not trigger workflows, so CI would never
-      # re-run on Claude's fix. workflow_dispatch is the exception that is allowed.
-      - name: Re-run CI if Claude pushed a fix
+      # Claude has no push rights. If it made a commit, this trusted step pushes it,
+      # then re-dispatches CI: commits pushed with GITHUB_TOKEN do not trigger
+      # workflows, but workflow_dispatch is the allowed exception.
+      - name: Push Claude's fix commit and re-run CI
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.pull_request.head.ref }}
           BEFORE: ${{ github.event.pull_request.head.sha }}
         run: |
-          git fetch origin "$BRANCH"
-          if [ "$(git rev-parse "origin/$BRANCH")" != "$BEFORE" ]; then
+          if [ "$(git rev-parse HEAD)" != "$BEFORE" ]; then
+            git push origin "HEAD:refs/heads/$BRANCH"
             gh workflow run ci.yml --ref "$BRANCH"
           fi
