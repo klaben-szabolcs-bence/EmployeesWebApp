@@ -15,3 +15,8 @@ updates:
           - "@angular/*"
           - "@angular-devkit/*"
           - "@schematics/angular"
+  - package-ecosystem: "nuget"
+    directory: "/WebAPI/WebAPI"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
